@@ -34,73 +34,31 @@ Pre-1.0 we treat breaking changes as **minor** bumps (semver pre-1.0 convention)
 2. `npm run typecheck`
 3. `npm test`
 4. `npm run build`
-5. `npm publish --access public --provenance`
+5. `npm publish --access public` (authenticated by OIDC; provenance is automatic)
 
-`--provenance` requires `id-token: write` in the workflow permissions and publishes a sigstore attestation linking the package to the GitHub commit + workflow run that built it. Consumers can verify it with `npm audit signatures` or `npm view @prysmid/mcp --json | jq .dist.attestations`.
+`id-token: write` lets npm obtain the OIDC credential and publish a sigstore attestation linking the package to the GitHub commit + workflow run that built it. Consumers can verify it with `npm audit signatures` or `npm view @prysmid/mcp --json | jq .dist.attestations`.
 
-The publish step uses `NODE_AUTH_TOKEN` sourced from the repo secret `NPM_TOKEN`. **No 2FA / OTP is required at publish time** — the npm token is the only credential the workflow needs.
+Publishing uses **npm Trusted Publishing (OIDC)** — there is **no npm token**. The workflow asks GitHub for an OIDC token (`id-token: write`) and npm exchanges it for a short-lived publish credential that only works for this repo and this workflow file. Provenance is attached automatically. Nothing to rotate, nothing that expires silently (the old `NPM_TOKEN` setup broke twice with a misleading `404 PUT`).
 
-## The `NPM_TOKEN` secret
+## One-time setup on npmjs.com (owner of the `@prysmid` scope)
 
-The repo secret `NPM_TOKEN` mirrors the Secrevo entry **`NPM_PRYSMID_TOKEN_ALL_PACKAGES`** (canonical name per the Prysmid Secrevo naming convention `<PLATFORM>_<WORKSPACE>_<TYPE>_<DETAIL>`). Secrevo is the source of truth; the GitHub secret is a propagation.
+1. Sign in to npmjs.com with the account that owns the `prysmid` organization.
+2. Open the package page → **Settings** → **Trusted Publisher** → **GitHub Actions**.
+3. Fill in: Organization or user **`PrysmID`**, Repository **`mcp-server`**, Workflow filename **`publish.yml`**, Environment **(empty)**.
+4. Save. Optionally, under **Publishing access**, choose *Require two-factor authentication and disallow tokens* so only the trusted publisher can publish.
+5. Revoke the old granular token (`NPM_PRYSMID_TOKEN_ALL_PACKAGES`) once a release has gone out through the trusted publisher, and delete the repo secret `NPM_TOKEN`.
 
-### Rotation procedure
-
-Rotate the token in three cases:
-
-- **Calendar** — 7 days before the npm token expiration date shown in npmjs.com/settings/&lt;user&gt;/tokens.
-- **Suspected leak** — token value seen in any log, screenshot, chat, or workflow that did not need it.
-- **Silent failure** — publish workflow returns `npm error 404 PUT https://registry.npmjs.org/@prysmid%2fmcp` with no code change. This is the documented symptom of an expired npm Granular Access Token (see "Known gotchas" below).
-
-Steps:
-
-1. **Generate a new token on npmjs.com**:
-   - Log in with the account that owns the `prysmid` npm organization.
-   - Settings → Access Tokens → Generate New Token → **Granular Access Token**.
-   - Scope: `@prysmid` org, permission **Read and write**.
-   - Allowed IP ranges: **leave empty** (GitHub Actions runners use dynamic IPs).
-   - Expiration: maximum the plan permits (365 days recommended).
-   - Name: `prysmid-mcp-publish-YYYY-MM` for tracking.
-
-2. **Update Secrevo**:
-
-   ```bash
-   secrevo secret update NPM_PRYSMID_TOKEN_ALL_PACKAGES --from-file <token-file>
-   ```
-
-   Never paste the token into a shell argument (`--body "$TOKEN"`) — it lands in process listings. Use `--from-file` or stdin.
-
-3. **Propagate to GitHub Actions** (no value emitted to stdout):
-
-   ```bash
-   secrevo run --secret NPM_PRYSMID_TOKEN_ALL_PACKAGES=NPM_TOKEN \
-               --secret GITHUB_PERSONAL_ACCESS_TOKEN=GH_TOKEN \
-     -- bash -c 'printf "%s" "$NPM_TOKEN" | gh secret set NPM_TOKEN -R PrysmID/mcp-server'
-   ```
-
-4. **Re-trigger the workflow** if a publish was blocked by the old token:
-
-   ```bash
-   gh run rerun <failed_run_id> -R PrysmID/mcp-server --failed
-   ```
-
-   `--failed` re-runs only the failed jobs; you do not need to delete and recreate the tag.
-
-5. **Revoke the old token** in npmjs.com once the new run finishes `success`. Do not leave two valid tokens on the same scope for more than 24 hours.
+The job upgrades npm to `^11.5.1` because Node 22 ships an older npm without trusted-publishing support.
 
 ## Known gotchas
 
-### `404 Not Found - PUT /@prysmid%2fmcp` after a successful prior release
+### `404 Not Found - PUT /@prysmid%2fmcp`
 
-Symptom of an expired npm Granular Access Token. npm does **not** return 401 / 403 — it returns 404 as if the package did not exist. Fix is to rotate (procedure above). First observed 2026-05-20 during the v0.5.0 publish, ~30 days after the prior token was created.
+npm answers 404 (not 401/403) whenever it can't authenticate the publish. With trusted publishing that means the Trusted Publisher on npmjs.com doesn't match this run: check organization `PrysmID`, repository `mcp-server` and workflow filename `publish.yml` (exact, case-sensitive), and that the job has `id-token: write` and npm >= 11.5.1. (Under the old token setup it meant an expired token — observed 2026-05-20 and 2026-12-17.)
 
 ### Provenance attestation appears in sigstore even when `npm publish` fails
 
 The workflow signs and publishes the provenance attestation **before** the registry upload. If the registry rejects the upload, the attestation is already in the transparency log (search.sigstore.dev). This is harmless — the package version it points to does not exist on npm, so nothing resolves to it — but it means the sigstore index will show a "ghost" entry for the failed attempt. On the successful retry, a new attestation is published; both remain in the immutable log forever.
-
-### `gh secret set --body-file` is not available
-
-`gh` ≤ 2.88 only has `--body` (which puts the value in the process argv) and stdin (which does not). Use the stdin form shown in step 3 of the rotation procedure.
 
 ### `npm version` mutates `package-lock.json` too
 

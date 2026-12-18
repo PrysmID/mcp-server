@@ -3,12 +3,18 @@ on:
   push:
     tags: ["v*.*.*"]
 
+# npm Trusted Publishing (OIDC): no NPM_TOKEN. npm exchanges the GitHub
+# Actions OIDC token for a short-lived publish credential, scoped to this
+# repo + this workflow file as configured on npmjs.com (package settings →
+# Trusted Publisher). Provenance is attached automatically.
+# Requires npm >= 11.5.1 and `id-token: write`. See RELEASING.md.
+
 jobs:
   publish:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write   # for npm provenance
+      id-token: write   # OIDC for trusted publishing + provenance
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -16,10 +22,10 @@ jobs:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
           cache: npm
+      - name: npm >= 11.5.1 (trusted publishing)
+        run: npm install -g npm@^11.5.1 && npm --version
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
-      - run: npm publish --access public --provenance
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - run: npm publish --access public
